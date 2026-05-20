@@ -1,0 +1,218 @@
+# =============================================================================
+#  DePIN Uptime Monitor — Miner Node Configuration
+#  File:    miner.toml
+#  Version: 1.0.0
+# =============================================================================
+#
+#  CONFIGURATION PRIORITY  (highest → lowest)
+#  ─────────────────────────────────────────────────────────────────────────────
+#  1. Environment variables   MINER__<SECTION>__<KEY>=value
+#     e.g.  MINER__NETWORK__GATEWAY_ADDR="https://gw.prod.io:443"
+#  2. This file  (miner.toml)
+#  3. Compiled-in defaults    (daemon runs safely with no file at all)
+#
+#  ▸ All _ms  values are milliseconds.
+#  ▸ All _secs values are seconds.
+#  ▸ Restart the daemon after editing — no hot-reload.
+# =============================================================================
+
+
+# ─── Node Identity ────────────────────────────────────────────────────────────
+#
+#  Path to the persistent Ed25519 keypair file (32-byte raw seed, binary).
+#
+#  FIRST RUN:   The daemon generates a fresh keypair and writes it here.
+#  EVERY RUN:   The same file is read and the same node_id is derived.
+#
+#  ⚠  CRITICAL — BACK THIS FILE UP.
+#     Losing identity.key = losing your permanent on-chain node identity
+#     and every unclaimed token balance tied to that public key.
+#
+#  Recommended file permissions:
+#     chmod 600 identity.key      (owner read/write only)
+#
+identity_key_path = "identity.key"
+
+#  ISO 3166-1 alpha-2 region code reported to the gateway.
+#  The coordinator uses this to route geographically relevant targets
+#  to nodes in the correct region for authentic residential uptime data.
+#
+#  Common values:
+#    "US"  "GB"  "DE"  "FR"  "NL"  "SG"  "JP"  "AU"  "CA"  "BR"  "IN"
+#
+region = "US"
+
+
+# ─── Network / Gateway ────────────────────────────────────────────────────────
+[network]
+
+#  Full URI of the Go gRPC ingress gateway.
+#  ▸ Must include the scheme.
+#  ▸ Production → always https:// (TLS enforced).
+#  ▸ Local dev  → http:// against a plaintext gRPC server only.
+#
+gateway_addr = "https://gateway.yourorg.io:443"
+
+#  Enable TLS encryption on the gateway connection.
+#  ▸ true  — required for all production deployments.
+#  ▸ false — only for local integration testing against http:// gRPC servers.
+#
+tls_enabled = true
+
+# ── Reconnection Backoff ──────────────────────────────────────────────────────
+#
+#  Algorithm: Full Jitter Exponential Backoff  (AWS Architecture Blog)
+#
+#    delay = random(0,  min(max_backoff_ms,  initial_backoff_ms × 2^attempt))
+#
+#  Why Full Jitter?
+#    If 10 000 nodes all lose their connection simultaneously (gateway restart),
+#    plain exponential backoff causes a coordinated reconnect storm at each
+#    power-of-two interval.  Full Jitter spreads reconnects uniformly across
+#    the entire window, protecting the gateway from thundering-herd overload.
+#
+#  Example progression with these defaults:
+#    Attempt 1 → random(0,    500) ms
+#    Attempt 2 → random(0,  1 000) ms
+#    Attempt 3 → random(0,  2 000) ms
+#    Attempt 4 → random(0,  4 000) ms
+#    Attempt 5 → random(0,  8 000) ms
+#    Attempt 6 → random(0, 16 000) ms
+#    Attempt 7 → random(0, 30 000) ms  ← capped at max_backoff_ms
+#    Attempt N → random(0, 30 000) ms  ← stays capped forever
+
+#  First reconnection delay ceiling (ms).
+#  The actual first delay is a random value in [0, initial_backoff_ms].
+initial_backoff_ms = 500
+
+#  Hard ceiling on any single backoff delay (ms).
+#  30 s balances recovery speed with gateway protection.
+max_backoff_ms = 30_000
+
+# ── Heartbeat ─────────────────────────────────────────────────────────────────
+#
+#  Interval in seconds between Ping frames sent to the gateway.
+#
+#  Purpose 1 — NAT keepalive:
+#    Residential routers silently expire TCP connection table entries for
+#    idle connections after 30–120 s.  A 15 s ping prevents the mapping
+#    from expiring, avoiding "zombie" connections that neither side detects
+#    until the next write attempt.
+#
+#  Purpose 2 — Liveness detection:
+#    The gateway tracks last-seen timestamps.  A node that misses two
+#    consecutive heartbeat windows is marked offline and its pending job
+#    assignments are redistributed to healthy nodes.
+#
+#  Recommended range: 10–30 s.  Do not exceed 30 s on residential connections.
+#
+heartbeat_interval_secs = 15
+
+#  Hard timeout for the initial TCP dial + TLS handshake to the gateway (ms).
+#  Fail fast and enter the backoff loop rather than hanging indefinitely
+#  when the gateway is unreachable.
+#
+gateway_connect_timeout_ms = 10_000
+
+
+# ─── Scheduler / Concurrency ──────────────────────────────────────────────────
+[scheduler]
+
+#  Maximum number of probe workers that may run simultaneously on this node.
+#
+#  Concurrency gate: enforced by a tokio::sync::Semaphore.
+#  Every worker spawn acquires an OwnedSemaphorePermit; the permit is
+#  released automatically (via Drop) when the task finishes, panics, or
+#  is cancelled — the semaphore is never leaked.
+#
+#  Resource budget per active worker:
+#    ▸ 1 open TCP socket (+ TLS session for HTTPS targets)
+#    ▸ ~32 KB  Tokio task stack
+#    ▸ ~50 KB  TLS session context (rustls, per-connection)
+#    Shared (one-time): DNS cache ~2 MB, TLS root store ~300 KB
+#
+#  Tuning by hardware class:
+#    Raspberry Pi 4   (1 GB RAM)   →   4
+#    Residential PC   (4 GB RAM)   →   8 – 12
+#    Light VPS        (2 vCPU)     →   8
+#    Cloud VM         (8 vCPU)     →  32 – 64
+#    Bare metal       (32 vCPU)    →  128+
+#
+#  Override per deployment:
+#    MINER__SCHEDULER__MAX_CONCURRENCY=32
+#
+max_concurrency = 8
+
+#  Depth of the internal MPSC channel buffer between the gRPC stream intake
+#  task and the worker dispatch loop.
+#
+#  When the gateway sends a large JobBatch while all semaphore slots are
+#  occupied, jobs queue here instead of blocking the stream reader.
+#  Blocking the stream reader would cause the gateway to time out the stream.
+#
+#  Rule of thumb: max_concurrency × 8.
+#  64 comfortably covers max_concurrency ≤ 16.
+#  Increase proportionally for larger concurrency pools.
+#
+channel_buffer = 64
+
+
+# ─── Probe Worker ─────────────────────────────────────────────────────────────
+[worker]
+
+#  Hard wall-clock ceiling for a single probe (ms).
+#
+#  Enforced by tokio::time::timeout wrapping the entire 4-phase measurement:
+#    DNS lookup → TCP connect → TLS handshake → TTFB
+#
+#  If a job from the gateway specifies a lower timeout_ms, that value wins.
+#
+#  When the timeout fires:
+#    ▸ The worker records a TTFB_TIMEOUT error result.
+#    ▸ Its OwnedSemaphorePermit is released immediately.
+#    ▸ The slot is freed for the next job — stalled servers never block the pool.
+#
+#  Safety bounds:
+#    ▸ Minimum recommended: 3 000 ms  (below this, slow-but-alive sites false-fail)
+#    ▸ Maximum recommended: 30 000 ms (above this, stuck workers accumulate)
+#
+default_probe_timeout_ms = 10_000
+
+#  Maximum idle persistent connections per host in the shared reqwest pool.
+#  Note: phased probes bypass this pool and use hyper directly for exact timing.
+#  This setting affects only utility/non-phased HTTP requests.
+#
+pool_max_idle_per_host = 32
+
+#  Idle timeout before a pooled connection is evicted (seconds).
+#  Connections idle longer than this are closed to free OS resources.
+#
+keep_alive_secs = 90
+
+
+# ─── Logging / Observability ──────────────────────────────────────────────────
+[logging]
+
+#  tracing-subscriber filter directive.
+#
+#  Format:   "target=level,target2=level,global_fallback"
+#  Levels:   error  <  warn  <  info  <  debug  <  trace
+#
+#  Presets:
+#    Production silent:   "depin_miner=warn"
+#    Production normal:   "depin_miner=info,warn"
+#    Debug probes:        "depin_miner::engine::worker=debug,depin_miner=info"
+#    Debug stream:        "depin_miner::network::stream=debug,depin_miner=info"
+#    Debug scheduler:     "depin_miner::engine::scheduler=debug,depin_miner=info"
+#    Suppress noisy deps: "depin_miner=debug,hyper=warn,rustls=warn,hickory=warn"
+#    Trace everything:    "trace"
+#
+filter = "depin_miner=info,warn"
+
+#  Emit structured JSON log lines instead of human-readable coloured output.
+#
+#  ▸ false — pretty coloured terminal output  (local development)
+#  ▸ true  — NDJSON one-object-per-line       (log aggregators: Datadog,
+#             Grafana Loki, AWS CloudWatch, GCP Cloud Logging, Elastic)
+#
+json = false
